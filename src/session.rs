@@ -3,8 +3,9 @@ use std::sync::Mutex;
 
 use anyhow::Result;
 use crate::types::{
-    Candidate, CandidatePagingInfo, InputMode, Intent, PreeditBuffer, ReadingPreview, Segment,
-    SessionIntentOutcome, SessionPhase, SessionState, StyledSpan, TranslitTarget,
+    Candidate, CandidatePagingInfo, CommittedSegment, ConvertOutput, ConvertRequest, InputMode,
+    Intent, PreeditBuffer, PreeditOp, ReadingPreview, Segment, SessionIntentOutcome, SessionPhase,
+    SessionState, StyledSpan, TranslitTarget,
 };
 use serde_json::json;
 
@@ -1003,27 +1004,380 @@ impl HazkeySessionPool {
         }
     }
 
-    pub fn convert_segments_stateless(
-        &self,
-        segments: &[Segment],
-    ) -> Result<Vec<Vec<Candidate>>> {
-        if segments.is_empty() {
-            return Ok(Vec::new());
+    /// Open-pipeline `PreeditSlot::apply_edit` backed by `hazkey-server`'s active romaji/kana table.
+    pub fn apply_preedit_edit(&self, state: &PreeditBuffer, op: PreeditOp) -> Result<PreeditBuffer> {
+        let mut next = state.clone();
+        match op {
+            PreeditOp::Clear => return Ok(PreeditBuffer::default()),
+            PreeditOp::CommitRaw => {
+                if next.raw.is_empty() {
+                    return Ok(next);
+                }
+                let flushed = self.flush_hazkey_raw(&next.raw)?;
+                splice_text_at_cursor(&mut next, &flushed);
+                next.raw.clear();
+                return Ok(next);
+            }
+            PreeditOp::MoveCursor(delta) => {
+                if !next.raw.is_empty() {
+                    let flushed = self.flush_hazkey_raw(&next.raw)?;
+                    splice_text_at_cursor(&mut next, &flushed);
+                    next.raw.clear();
+                }
+                let max = next.text.chars().count() as isize;
+                next.cursor_char = (next.cursor_char as isize + delta as isize).clamp(0, max) as usize;
+                return Ok(next);
+            }
+            PreeditOp::Backspace => {
+                if !next.raw.is_empty() {
+                    next.raw.pop();
+                    return Ok(next);
+                }
+                if next.cursor_char > 0 {
+                    let remove_idx = next.cursor_char - 1;
+                    let byte_start = char_to_byte_idx(&next.text, remove_idx);
+                    let byte_end = char_to_byte_idx(&next.text, next.cursor_char);
+                    next.text.replace_range(byte_start..byte_end, "");
+                    next.cursor_char = remove_idx;
+                }
+                return Ok(next);
+            }
+            PreeditOp::Delete => {
+                if !next.raw.is_empty() {
+                    let flushed = self.flush_hazkey_raw(&next.raw)?;
+                    splice_text_at_cursor(&mut next, &flushed);
+                    next.raw.clear();
+                }
+                let len = next.text.chars().count();
+                if next.cursor_char < len {
+                    let byte_start = char_to_byte_idx(&next.text, next.cursor_char);
+                    let byte_end = char_to_byte_idx(&next.text, next.cursor_char + 1);
+                    next.text.replace_range(byte_start..byte_end, "");
+                }
+                return Ok(next);
+            }
+            PreeditOp::InsertChar(s) => {
+                if s.is_empty() {
+                    return Ok(next);
+                }
+                if !s.is_ascii() {
+                    if !next.raw.is_empty() {
+                        let flushed = self.flush_hazkey_raw(&next.raw)?;
+                        splice_text_at_cursor(&mut next, &flushed);
+                        next.raw.clear();
+                    }
+                    splice_text_at_cursor(&mut next, &s);
+                    return Ok(next);
+                }
+                let seq = format!("{}{}", next.raw, s);
+                self.inner.lock().expect("hazkey lock").active_session =
+                    Some(0xFFFF_FFFF_0000_0002u64);
+                let _ = self.send_req(request_envelope::Payload::NewComposingText(
+                    commands::NewComposingText {},
+                ))?;
+                for ch in seq.chars() {
+                    self.send_req(request_envelope::Payload::InputChar(commands::InputChar {
+                        text: ch.to_string(),
+                    }))?;
+                }
+                let hira = self.get_composing_string(
+                    commands::get_composing_string::CharType::Hiragana,
+                    "",
+                )?;
+                let _ = self.send_req(request_envelope::Payload::NewComposingText(
+                    commands::NewComposingText {},
+                ));
+                let (confirmed, pending_raw) = split_confirmed_and_pending_ascii(&hira);
+                if !confirmed.is_empty() {
+                    splice_text_at_cursor(&mut next, &confirmed);
+                }
+                next.raw = pending_raw;
+                return Ok(next);
+            }
+        }
+    }
+
+    fn reset_and_feed_chars(&self, s: &str) -> Result<()> {
+        let _ = self.send_req(request_envelope::Payload::NewComposingText(
+            commands::NewComposingText {},
+        ))?;
+        for ch in s.chars() {
+            self.send_req(request_envelope::Payload::InputChar(commands::InputChar {
+                text: ch.to_string(),
+            }))?;
+        }
+        Ok(())
+    }
+
+    fn flush_hazkey_raw(&self, raw: &str) -> Result<String> {
+        if raw == "n" {
+            return Ok("ん".to_string());
         }
         self.inner.lock().expect("hazkey lock").active_session = Some(0xFFFF_FFFF_0000_0002u64);
-        let mut all = Vec::with_capacity(segments.len());
-        for seg in segments {
+        self.reset_and_feed_chars(raw)?;
+        let hira =
+            self.get_composing_string(commands::get_composing_string::CharType::Hiragana, "")?;
+        let _ = self.send_req(request_envelope::Payload::NewComposingText(
+            commands::NewComposingText {},
+        ));
+        if hira == "n" {
+            Ok("ん".to_string())
+        } else {
+            Ok(hira)
+        }
+    }
+
+    /// Open-pipeline `SegmenterSlot::segment`: preserves user `locked_splits` and treats
+    /// the remaining sentence as a whole-context Zenzai segment.
+    pub fn segment_text(
+        &self,
+        text: &str,
+        _cursor_byte: usize,
+        locked_splits: &[usize],
+    ) -> Result<Vec<Segment>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut valid_splits: Vec<usize> = locked_splits
+            .iter()
+            .copied()
+            .filter(|&b| b > 0 && b < text.len() && text.is_char_boundary(b))
+            .collect();
+        valid_splits.sort_unstable();
+        valid_splits.dedup();
+
+        let mut segments = Vec::new();
+        let mut offset = 0usize;
+        for split in valid_splits {
+            segments.push(Segment {
+                reading: text[offset..split].to_string(),
+                start_byte: offset,
+                end_byte: split,
+                locked: true,
+            });
+            offset = split;
+        }
+        if offset < text.len() {
+            segments.push(Segment {
+                reading: text[offset..].to_string(),
+                start_byte: offset,
+                end_byte: text.len(),
+                locked: false,
+            });
+        }
+        Ok(segments)
+    }
+
+    fn set_request_context(&self, surrounding_text: Option<&str>, surrounding_cursor: u32, append: &str) {
+        let base = surrounding_text.unwrap_or("");
+        let context = format!("{base}{append}");
+        let anchor = (surrounding_cursor as i32).saturating_add(append.len() as i32);
+        let _ = self.send_req(request_envelope::Payload::SetContext(commands::SetContext {
+            context,
+            anchor,
+        }));
+    }
+
+    /// Open-pipeline `ConverterSlot::convert`: preserves Zenzai live conversion,
+    /// reading preview, unfocused suggests, prefix completion (`sub_hiragana`), and paging.
+    pub fn convert_request(&self, req: &ConvertRequest) -> Result<ConvertOutput> {
+        if req.segments.is_empty() {
+            return Ok(ConvertOutput::default());
+        }
+        self.inner.lock().expect("hazkey lock").active_session = Some(0xFFFF_FFFF_0000_0002u64);
+        let default_ps = self.inner.lock().expect("hazkey lock").default_page_size as usize;
+
+        if req.segments.len() == 1 {
+            let hiragana = &req.segments[0].reading;
+            self.set_request_context(req.surrounding_text.as_deref(), req.surrounding_cursor, "");
+            self.reset_and_feed_chars(hiragana)?;
+            let resp = self.send_req(request_envelope::Payload::GetCandidates(
+                commands::GetCandidates {
+                    is_suggest: req.is_suggest,
+                },
+            ))?;
+            let hira_cursor = if req.is_suggest {
+                self.get_hiragana_with_cursor()
+            } else {
+                None
+            };
             let _ = self.send_req(request_envelope::Payload::NewComposingText(
                 commands::NewComposingText {},
-            ))?;
-            self.send_req(request_envelope::Payload::InputChar(commands::InputChar {
-                text: seg.reading.clone(),
-            }))?;
+            ));
+
+            let res = match resp.payload {
+                Some(response_envelope::Payload::Candidates(c)) => c,
+                _ => commands::CandidatesResult::default(),
+            };
+            let ps = if res.page_size > 0 {
+                (res.page_size as usize).clamp(1, 9)
+            } else {
+                default_ps.clamp(1, 9)
+            };
+
+            let mut items = Vec::with_capacity(res.candidates.len());
+            for (i, c) in res.candidates.iter().enumerate() {
+                let prefix_reading = if !c.sub_hiragana.is_empty()
+                    && hiragana.ends_with(&c.sub_hiragana)
+                    && c.sub_hiragana.len() < hiragana.len()
+                    && hiragana.is_char_boundary(hiragana.len() - c.sub_hiragana.len())
+                {
+                    hiragana[..hiragana.len() - c.sub_hiragana.len()].to_string()
+                } else {
+                    hiragana.clone()
+                };
+                items.push(Candidate {
+                    text: c.text.clone(),
+                    reading: prefix_reading,
+                    comment: if c.sub_hiragana.is_empty() {
+                        None
+                    } else {
+                        Some(format!("+{}", c.sub_hiragana))
+                    },
+                    source: "hazkey".into(),
+                    score: 1.0 - (i as f32 * 0.001),
+                    id: Some(i as i32),
+                });
+            }
+
+            let live_text = if !res.live_text.is_empty() {
+                res.live_text.clone()
+            } else {
+                hiragana.clone()
+            };
+
+            if req.is_suggest {
+                let segment_candidates = if items.is_empty() || res.page_size <= 0 {
+                    vec![Vec::new()]
+                } else {
+                    vec![items]
+                };
+                let prompt_hint = if !segment_candidates[0].is_empty() {
+                    Some("Press Tab to Select".to_string())
+                } else {
+                    None
+                };
+                let reading_preview = hira_cursor.and_then(|(b, o, a)| {
+                    if b.is_empty() && o.is_empty() && a.is_empty() {
+                        None
+                    } else {
+                        Some(ReadingPreview {
+                            before: b,
+                            focus: o,
+                            after: a,
+                        })
+                    }
+                });
+                return Ok(ConvertOutput {
+                    segment_candidates,
+                    candidate_paging: Some(CandidatePagingInfo {
+                        total_count: None,
+                        page_offset: 0,
+                        has_prev: None,
+                        has_next: None,
+                        footer_label: None,
+                        unfocused: true,
+                        selection_labels: Vec::new(),
+                        numbered: Some(true),
+                    }),
+                    preedit_spans: Some(vec![StyledSpan {
+                        text: live_text.clone(),
+                        highlight: false,
+                        underline: true,
+                    }]),
+                    preedit_cursor_byte: Some(live_text.len()),
+                    live_commit_text: Some(live_text),
+                    reading_preview,
+                    prompt_hint,
+                    page_size: Some(ps),
+                    ..Default::default()
+                });
+            }
+
+            if items.is_empty() {
+                items.push(Candidate {
+                    text: hiragana.clone(),
+                    reading: hiragana.clone(),
+                    comment: None,
+                    source: "hazkey".into(),
+                    score: 0.1,
+                    id: Some(0),
+                });
+            }
+
+            let mut preedit_spans = None;
+            let mut preedit_cursor_byte = None;
+            let mut candidate_meaning = None;
+            if let Some(c0) = items.first()
+                && !c0.reading.is_empty()
+                && c0.reading.len() < hiragana.len()
+                && hiragana.starts_with(&c0.reading)
+                && hiragana.is_char_boundary(c0.reading.len())
+            {
+                let sub = &hiragana[c0.reading.len()..];
+                preedit_cursor_byte = Some(c0.text.len() + sub.len());
+                preedit_spans = Some(vec![
+                    StyledSpan {
+                        text: c0.text.clone(),
+                        highlight: true,
+                        underline: false,
+                    },
+                    StyledSpan {
+                        text: sub.to_string(),
+                        highlight: false,
+                        underline: true,
+                    },
+                ]);
+                candidate_meaning = c0.comment.clone();
+            }
+
+            return Ok(ConvertOutput {
+                segment_candidates: vec![items],
+                candidate_paging: Some(CandidatePagingInfo {
+                    total_count: None,
+                    page_offset: 0,
+                    has_prev: None,
+                    has_next: None,
+                    footer_label: None,
+                    unfocused: false,
+                    selection_labels: Vec::new(),
+                    numbered: Some(true),
+                }),
+                preedit_spans,
+                preedit_cursor_byte,
+                candidate_meaning,
+                page_size: Some(ps),
+                ..Default::default()
+            });
+        }
+
+        // Multi-segment input (e.g., from a multi-clause Segmenter or manual segment resize).
+        let mut all = Vec::with_capacity(req.segments.len());
+        let mut live_joined = String::new();
+        let mut append_ctx = String::new();
+        let mut effective_ps = default_ps.clamp(1, 9);
+
+        for seg in &req.segments {
+            self.set_request_context(
+                req.surrounding_text.as_deref(),
+                req.surrounding_cursor,
+                &append_ctx,
+            );
+            self.reset_and_feed_chars(&seg.reading)?;
             let resp = self.send_req(request_envelope::Payload::GetCandidates(
-                commands::GetCandidates { is_suggest: false },
+                commands::GetCandidates {
+                    is_suggest: req.is_suggest,
+                },
             ))?;
             let mut cands = Vec::new();
+            let mut seg_live = seg.reading.clone();
             if let Some(response_envelope::Payload::Candidates(res)) = resp.payload {
+                if res.page_size > 0 {
+                    effective_ps = (res.page_size as usize).clamp(1, 9);
+                }
+                if !res.live_text.is_empty() {
+                    seg_live = res.live_text.clone();
+                }
                 for (i, c) in res.candidates.into_iter().enumerate() {
                     cands.push(Candidate {
                         text: c.text,
@@ -1039,7 +1393,7 @@ impl HazkeySessionPool {
                     });
                 }
             }
-            if cands.is_empty() {
+            if cands.is_empty() && !req.is_suggest {
                 cands.push(Candidate {
                     text: seg.reading.clone(),
                     reading: seg.reading.clone(),
@@ -1049,11 +1403,214 @@ impl HazkeySessionPool {
                     id: Some(0),
                 });
             }
+            let top_surface = cands
+                .first()
+                .map(|c| c.text.as_str())
+                .unwrap_or(seg_live.as_str());
+            append_ctx.push_str(top_surface);
+            live_joined.push_str(&seg_live);
             all.push(cands);
         }
         let _ = self.send_req(request_envelope::Payload::NewComposingText(
             commands::NewComposingText {},
         ));
-        Ok(all)
+
+        if req.is_suggest {
+            let full_reading: String = req.segments.iter().map(|s| s.reading.as_str()).collect();
+            return Ok(ConvertOutput {
+                segment_candidates: all,
+                candidate_paging: Some(CandidatePagingInfo {
+                    total_count: None,
+                    page_offset: 0,
+                    has_prev: None,
+                    has_next: None,
+                    footer_label: None,
+                    unfocused: true,
+                    selection_labels: Vec::new(),
+                    numbered: Some(true),
+                }),
+                preedit_spans: Some(vec![StyledSpan {
+                    text: live_joined.clone(),
+                    highlight: false,
+                    underline: true,
+                }]),
+                preedit_cursor_byte: Some(live_joined.len()),
+                live_commit_text: Some(live_joined),
+                reading_preview: Some(ReadingPreview {
+                    before: full_reading,
+                    focus: String::new(),
+                    after: String::new(),
+                }),
+                page_size: Some(effective_ps),
+                ..Default::default()
+            });
+        }
+
+        Ok(ConvertOutput {
+            segment_candidates: all,
+            candidate_paging: Some(CandidatePagingInfo {
+                total_count: None,
+                page_offset: 0,
+                has_prev: None,
+                has_next: None,
+                footer_label: None,
+                unfocused: false,
+                selection_labels: Vec::new(),
+                numbered: Some(true),
+            }),
+            page_size: Some(effective_ps),
+            ..Default::default()
+        })
+    }
+
+    pub fn convert_segments_stateless(
+        &self,
+        segments: &[Segment],
+    ) -> Result<Vec<Vec<Candidate>>> {
+        let out = self.convert_request(&ConvertRequest {
+            segments: segments.to_vec(),
+            active_segment: 0,
+            surrounding_text: None,
+            surrounding_cursor: 0,
+            epoch: 0,
+            is_suggest: false,
+            mode: InputMode::Hiragana,
+        })?;
+        Ok(out.segment_candidates)
+    }
+
+    /// Commits chosen segments to `hazkey-server` so Zenzai/Hazkey records learning history.
+    pub fn on_commit_segments(&self, committed: &[CommittedSegment]) -> Result<()> {
+        if committed.is_empty() {
+            return Ok(());
+        }
+        self.inner.lock().expect("hazkey lock").active_session = Some(0xFFFF_FFFF_0000_0002u64);
+        let mut ctx_append = String::new();
+        for seg in committed {
+            if seg.reading.is_empty() {
+                continue;
+            }
+            self.set_request_context(None, 0, &ctx_append);
+            self.reset_and_feed_chars(&seg.reading)?;
+            let resp = self.send_req(request_envelope::Payload::GetCandidates(
+                commands::GetCandidates { is_suggest: false },
+            ))?;
+            if let Some(response_envelope::Payload::Candidates(res)) = resp.payload {
+                if let Some(idx) = res.candidates.iter().position(|c| c.text == seg.surface) {
+                    let _ = self.send_req(request_envelope::Payload::PrefixComplete(
+                        commands::PrefixComplete { index: idx as i32 },
+                    ));
+                }
+            }
+            ctx_append.push_str(&seg.surface);
+        }
+        let _ = self.send_req(request_envelope::Payload::SaveLearningData(
+            commands::SaveLearningData {},
+        ));
+        let _ = self.send_req(request_envelope::Payload::NewComposingText(
+            commands::NewComposingText {},
+        ));
+        Ok(())
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn splice_text_at_cursor(buf: &mut PreeditBuffer, insert: &str) {
+    let byte_pos = char_to_byte_idx(&buf.text, buf.cursor_char);
+    buf.text.insert_str(byte_pos, insert);
+    buf.cursor_char += insert.chars().count();
+}
+
+fn split_confirmed_and_pending_ascii(s: &str) -> (String, String) {
+    let chars: Vec<char> = s.chars().collect();
+    let mut split = chars.len();
+    while split > 0 && chars[split - 1].is_ascii_lowercase() {
+        split -= 1;
+    }
+    (
+        chars[..split].iter().collect(),
+        chars[split..].iter().collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_pipeline_preedit_segmenter_converter_work_independently() {
+        let pool = HazkeySessionPool::new(HazkeyIpcClient::new(None));
+
+        // 1) Preedit: type "nihongo" + pending "k" -> "にほんご" + raw "k"
+        let mut buf = PreeditBuffer::default();
+        for ch in ["n", "i", "h", "o", "n", "g", "o", "k"] {
+            buf = pool
+                .apply_preedit_edit(&buf, PreeditOp::InsertChar(ch.into()))
+                .unwrap();
+        }
+        assert_eq!(buf.text, "にほんご");
+        assert_eq!(buf.raw, "k");
+
+        let mut nbuf = PreeditBuffer::default();
+        nbuf = pool.apply_preedit_edit(&nbuf, PreeditOp::InsertChar("n".into())).unwrap();
+        assert_eq!(nbuf.raw, "n");
+        let nbuf_flushed = pool.apply_preedit_edit(&nbuf, PreeditOp::CommitRaw).unwrap();
+        assert_eq!(nbuf_flushed.text, "ん");
+
+        // 2) Segmenter: respects locked_splits & produces whole sentence otherwise
+        let segs_full = pool.segment_text("きょうはいいてんきです", 0, &[]).unwrap();
+        assert_eq!(segs_full.len(), 1);
+        let segs_locked = pool
+            .segment_text("きょうはいいてんきです", 0, &["きょうは".len()])
+            .unwrap();
+        assert_eq!(segs_locked.len(), 2);
+        assert!(segs_locked[0].locked);
+
+        // 3) Converter: live conversion + full candidates + prefix candidate detection
+        let live_out_hira = pool
+            .convert_request(&ConvertRequest {
+                segments: vec![Segment {
+                    reading: "にほんご".into(),
+                    start_byte: 0,
+                    end_byte: "にほんご".len(),
+                    locked: false,
+                }],
+                active_segment: 0,
+                surrounding_text: None,
+                surrounding_cursor: 0,
+                epoch: 1,
+                is_suggest: true,
+                mode: InputMode::Hiragana,
+            })
+            .unwrap();
+        assert_eq!(live_out_hira.live_commit_text.as_deref(), Some("日本語"));
+        assert!(live_out_hira.segment_candidates[0].iter().any(|c| c.text == "日本語"));
+        assert_eq!(live_out_hira.candidate_paging.as_ref().map(|p| p.unfocused), Some(true));
+
+        let full_out = pool
+            .convert_request(&ConvertRequest {
+                segments: segs_full,
+                active_segment: 0,
+                surrounding_text: None,
+                surrounding_cursor: 0,
+                epoch: 2,
+                is_suggest: false,
+                mode: InputMode::Hiragana,
+            })
+            .unwrap();
+        assert!(!full_out.segment_candidates[0].is_empty());
+        assert!(full_out.segment_candidates[0].iter().any(|c| c.text.contains("天気")));
+        assert_eq!(full_out.candidate_paging.as_ref().map(|p| p.unfocused), Some(false));
+        pool.on_commit_segments(&[CommittedSegment {
+            reading: "にほんご".into(),
+            surface: "日本語".into(),
+        }])
+        .unwrap();
     }
 }

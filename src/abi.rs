@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::ipc::HazkeyIpcClient;
 use crate::session::HazkeySessionPool;
 use crate::types::{
-    ConfigField, ConfigFieldKind, ConfigSchema, ConvertOutput, ConvertRequest,
-    NativeModuleManifest, PluginMetadata, PreeditBuffer, PreeditOp, Segment, SelectOption,
+    CommittedSegment, ConfigField, ConfigFieldKind, ConfigSchema, ConvertRequest,
+    NativeModuleManifest, PluginMetadata, PreeditBuffer, PreeditOp, SelectOption,
     SessionIntentContextOwned, SessionIntentOutcome, SessionState, SlotKind,
 };
 
@@ -307,45 +307,44 @@ fn dispatch_call(
             #[derive(Deserialize)]
             struct Req {
                 state: PreeditBuffer,
-                #[allow(dead_code)]
                 op: PreeditOp,
             }
             let req: Req = serde_json::from_str(input_json)?;
-            Ok(serde_json::to_string(&req.state)?)
+            let next = pool.apply_preedit_edit(&req.state, req.op)?;
+            Ok(serde_json::to_string(&next)?)
         }
         "segment" => {
             #[derive(Deserialize)]
             struct Req {
                 text: String,
+                #[serde(default)]
+                cursor_byte: usize,
+                #[serde(default)]
+                locked_splits: Vec<usize>,
             }
             let req: Req = serde_json::from_str(input_json)?;
-            let out = if req.text.is_empty() {
-                Vec::new()
-            } else {
-                vec![Segment {
-                    reading: req.text.clone(),
-                    start_byte: 0,
-                    end_byte: req.text.len(),
-                    locked: false,
-                }]
-            };
-            Ok(serde_json::to_string(&out)?)
+            let segs = pool.segment_text(&req.text, req.cursor_byte, &req.locked_splits)?;
+            Ok(serde_json::to_string(&segs)?)
         }
         "convert" => {
             let req: ConvertRequest = serde_json::from_str(input_json)?;
-            let segment_candidates = pool.convert_segments_stateless(&req.segments)?;
-            Ok(serde_json::to_string(&ConvertOutput {
-                segment_candidates,
-                async_pending: false,
-            })?)
+            let out = pool.convert_request(&req)?;
+            Ok(serde_json::to_string(&out)?)
         }
-        "on_commit" => Ok("{}".to_string()),
+        "on_commit" => {
+            let committed: Vec<CommittedSegment> = serde_json::from_str(input_json)?;
+            pool.on_commit_segments(&committed)?;
+            Ok("{}".to_string())
+        }
         "handle_session_intent" => {
             #[derive(Deserialize)]
             struct Req {
+                #[allow(dead_code)]
                 session_id: u64,
                 state: SessionState,
+                #[allow(dead_code)]
                 intent: crate::types::Intent,
+                #[allow(dead_code)]
                 context: SessionIntentContextOwned,
             }
             #[derive(Serialize)]
@@ -353,16 +352,9 @@ fn dispatch_call(
                 outcome: Option<SessionIntentOutcome>,
                 state: SessionState,
             }
-            let mut req: Req = serde_json::from_str(input_json)?;
-            let outcome = if req.context.preedit_id == "hazkey.preedit"
-                && req.context.segmenter_id == "hazkey.segmenter"
-            {
-                Some(pool.handle_intent(req.session_id, &mut req.state, &req.intent)?)
-            } else {
-                None
-            };
+            let req: Req = serde_json::from_str(input_json)?;
             Ok(serde_json::to_string(&Resp {
-                outcome,
+                outcome: None,
                 state: req.state,
             })?)
         }
