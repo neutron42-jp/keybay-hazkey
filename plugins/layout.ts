@@ -1,5 +1,18 @@
-import type { HostContext, LayoutPlugin, RenderSnapshot, StateSnapshot } from '../../types/keybay';
-import { renderStandardLayout } from 'keybay/shared/layout';
+import type {
+  CandidateListRender,
+  HostContext,
+  LayoutPlugin,
+  RenderSnapshot,
+  StateSnapshot,
+} from '../../types/keybay';
+import {
+  buildCandidateLabels,
+  buildPreeditRender,
+  decideLayoutHint,
+  formatCandidateCounter,
+  formatReadingPreview,
+  getModeLabel,
+} from 'keybay/shared/layout';
 
 export const manifest = {
   id: 'hazkey.layout',
@@ -8,8 +21,9 @@ export const manifest = {
   provides: ['layout'],
   configSchema: {
     plugin_id: 'hazkey.layout',
-    display_name: 'Hazkey Layout (Live Conversion & Aux)',
-    description: 'Reproduces Hazkey live conversion preedit, cursor hiragana AUX, [Press Tab to Select], and [1/N] counters',
+    display_name: 'Hazkey Layout (Live Reading & Tab Hint)',
+    description:
+      'Shows composing hiragana/reading bar in AuxUp, [Press Tab to Select] in AuxDown, numbered vertical candidates, and [N/Total] counters',
     fields: [
       {
         key: 'layout_mode',
@@ -38,12 +52,12 @@ export const manifest = {
       },
       {
         key: 'show_hiragana_aux',
-        label: 'Show Cursor Hiragana Reading in AuxUp While Composing',
+        label: 'Show Cursor Reading Bar in AuxUp While Composing',
         spec: { kind: 'toggle', default: true },
       },
       {
         key: 'show_tab_to_select',
-        label: 'Show [Press Tab to Select] Hint in AuxDown',
+        label: 'Show Selection Prompt Hint in AuxDown While Composing',
         spec: { kind: 'toggle', default: true },
       },
       {
@@ -70,17 +84,63 @@ export function apply(ctx: HostContext): LayoutPlugin {
 
   return {
     render(state: StateSnapshot): RenderSnapshot {
-      return renderStandardLayout(state, {
-        layoutMode,
-        preeditMode,
-        labelStyle: 'backend',
-        showAuxUp: state.phase === 'Converting' || showHiraAux,
-        showAuxDown: showTabHint || state.mode === 'Direct',
-        showModePopup,
-        fallbackPopupMs: modePopupMs,
-        showSegmentFallback: true,
-        pagedHeader: true,
-      });
+      const preeditRender = buildPreeditRender(state, { showSegmentFallback: true });
+      const hasPreedit = preeditRender !== null;
+
+      const items = state.segment_candidates[state.active_segment] || [];
+      const curIdx = state.selected_candidate[state.active_segment] ?? 0;
+      const paging = state.candidate_paging;
+      const pageSize = state.page_size || 9;
+
+      let candidatesRender: CandidateListRender | null = null;
+      if (items.length > 0) {
+        candidatesRender = {
+          items,
+          cursor_index: paging?.unfocused ? null : curIdx,
+          page_size: pageSize,
+          layout_hint: decideLayoutHint(layoutMode, items),
+          selection_labels: buildCandidateLabels(items.length, pageSize, 'numbers', state, false),
+          total_count: paging?.total_count ?? null,
+          page_offset: paging?.page_offset ?? 0,
+          has_prev: paging?.has_prev ?? null,
+          has_next: paging?.has_next ?? null,
+        };
+      }
+
+      let auxUp: string | null = null;
+      let auxDown: string | null = null;
+      let auxAutoHideMs = 0;
+
+      if (state.phase === 'Converting') {
+        const counter = formatCandidateCounter(state);
+        if (counter) {
+          auxUp = `[${counter}]`;
+        } else if (paging?.footer_label) {
+          auxUp = `[${paging.footer_label}]`;
+        }
+      } else if (state.phase === 'Composing' && showHiraAux) {
+        auxUp = formatReadingPreview(state);
+      } else if (showModePopup && !hasPreedit && ((state.mode_popup_ms ?? 0) > 0 || state.mode_changed)) {
+        auxUp = getModeLabel(state.mode);
+        auxAutoHideMs = (state.mode_popup_ms && state.mode_popup_ms > 0) ? state.mode_popup_ms : modePopupMs;
+      }
+
+      if (state.mode === 'Direct' && hasPreedit) {
+        auxDown = '[Direct Input]';
+      } else if (state.phase === 'Composing' && showTabHint && items.length > 0) {
+        auxDown = `[${state.prompt_hint ?? 'Press Tab to Select'}]`;
+      }
+
+      return {
+        consumed: true,
+        client_preedit: preeditMode === 'inline' ? preeditRender : null,
+        popup_preedit: preeditMode === 'popup' ? preeditRender : null,
+        aux_up: auxUp,
+        aux_down: auxDown,
+        aux_auto_hide_ms: auxAutoHideMs,
+        candidates: candidatesRender,
+        epoch: state.epoch,
+      };
     },
   };
 }

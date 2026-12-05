@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use anyhow::Result;
 use crate::types::{
-    Candidate, CandidatePagingInfo, InputMode, Intent, PreeditBuffer, Segment,
+    Candidate, CandidatePagingInfo, InputMode, Intent, PreeditBuffer, ReadingPreview, Segment,
     SessionIntentOutcome, SessionPhase, SessionState, StyledSpan, TranslitTarget,
 };
 use serde_json::json;
@@ -172,8 +172,10 @@ impl HazkeySessionPool {
     }
 
     fn clear_hazkey_custom(state: &mut SessionState) {
-        state.aux_up_text = None;
-        state.aux_down_text = None;
+        state.reading_preview = None;
+        state.typed_keys = None;
+        state.prompt_hint = None;
+        state.candidate_meaning = None;
         if let Some(obj) = state.custom_data.as_object_mut() {
             obj.remove("hazkey_live_index");
         }
@@ -296,21 +298,25 @@ impl HazkeySessionPool {
                 numbered: Some(true),
             });
             let hira_cursor = self.get_hiragana_with_cursor();
-            state.aux_up_text = hira_cursor.and_then(|(b, o, a)| {
-                let combined = if o.is_empty() {
-                    format!("{b}{a}")
+            state.reading_preview = hira_cursor.and_then(|(b, o, a)| {
+                if b.is_empty() && o.is_empty() && a.is_empty() {
+                    None
                 } else {
-                    format!("{b}[{o}]{a}")
-                };
-                if combined.is_empty() { None } else { Some(combined) }
+                    Some(ReadingPreview {
+                        before: b,
+                        focus: o,
+                        after: a,
+                    })
+                }
             });
-            state.aux_down_text = if state.mode == InputMode::Direct && !state.preedit.text.is_empty() {
-                Some("[Direct Input]".to_string())
+            state.prompt_hint = if state.mode == InputMode::Direct && !state.preedit.text.is_empty() {
+                Some("Direct Input".to_string())
             } else if !state.segment_candidates.is_empty() {
-                Some("[Press Tab to Select]".to_string())
+                Some("Press Tab to Select".to_string())
             } else {
                 None
             };
+            state.candidate_meaning = None;
             if let Some(obj) = state.custom_data.as_object_mut() {
                 obj.insert("hazkey_live_index".into(), json!(res.live_text_index));
             }
@@ -398,8 +404,9 @@ impl HazkeySessionPool {
         };
         state.preedit_spans = Some(spans);
         state.preedit_cursor_byte = Some(full_text.len());
-        state.aux_up_text = Some(format!("[{}/{}]", idx + 1, cands.len()));
-        state.aux_down_text = None;
+        state.reading_preview = None;
+        state.prompt_hint = None;
+        state.candidate_meaning = chosen.comment.clone();
     }
 
     fn commit_current_and_reset(
