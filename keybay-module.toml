@@ -1,0 +1,9 @@
+id = "hazkey"
+name = "Keybay Hazkey + Zenzai Module"
+version = "0.1.0"
+description = "Connects Keybay to hazkey-server (AzooKeyKanaKanjiConverter + Zenzai LLM conversion) with live conversion and customizable keybindings"
+plugins = ["plugins/keymap.ts", "plugins/layout.ts"]
+
+[native]
+cargo_manifest = "Cargo.toml"
+library_name = "keybay_hazkey_module"

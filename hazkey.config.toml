@@ -1,0 +1,37 @@
+# Hazkey + Zenzai full preset for Keybay.
+# Reproduces hazkey-server (including Zenzai live conversion and prefix completion)
+# with customizable Keymap & Layout slots.
+
+[slots]
+keymap = "hazkey.keymap"
+preedit = "hazkey.preedit"
+segmenter = "hazkey.segmenter"
+converter = "hazkey.converter"
+layout = "hazkey.layout"
+
+[runtime]
+log_session_jsonl = false
+wasm_timeout_ms = 50
+
+[plugins."hazkey.keymap"]
+shift_tap_action = "none"
+ime_toggle = "Zenkaku_Hankaku, Ctrl+Space"
+ime_on = "Henkan, Hiragana, Kanji"
+ime_off = "Muhenkan, Eisu_toggle"
+
+[plugins."hazkey.converter"]
+zenzai_enable = true
+zenzai_infer_limit = 10
+zenzai_contextual_mode = true
+auto_convert_mode = "multiple_chars"
+suggestion_list_mode = "predictive"
+num_suggestions = 5
+num_candidates_per_page = 9
+
+[plugins."hazkey.layout"]
+layout_mode = "vertical"
+preedit_mode = "inline"
+show_hiragana_aux = true
+show_tab_to_select = true
+show_mode_popup = true
+mode_popup_ms = 1200
