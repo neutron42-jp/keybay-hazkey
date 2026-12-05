@@ -1184,8 +1184,52 @@ impl HazkeySessionPool {
         if req.segments.is_empty() {
             return Ok(ConvertOutput::default());
         }
-        self.inner.lock().expect("hazkey lock").active_session = Some(0xFFFF_FFFF_0000_0002u64);
         let default_ps = self.inner.lock().expect("hazkey lock").default_page_size as usize;
+        let full_reading: String = req.segments.iter().map(|s| s.reading.as_str()).collect();
+        if full_reading.is_ascii() {
+            let segment_candidates = if req.is_suggest {
+                vec![Vec::new(); req.segments.len()]
+            } else {
+                req.segments
+                    .iter()
+                    .map(|seg| {
+                        vec![Candidate {
+                            text: seg.reading.clone(),
+                            reading: seg.reading.clone(),
+                            comment: None,
+                            source: "hazkey".into(),
+                            score: 1.0,
+                            id: Some(0),
+                        }]
+                    })
+                    .collect()
+            };
+            return Ok(ConvertOutput {
+                segment_candidates,
+                live_commit_text: if req.is_suggest {
+                    Some(full_reading.clone())
+                } else {
+                    None
+                },
+                preedit_spans: if req.is_suggest {
+                    Some(vec![StyledSpan {
+                        text: full_reading.clone(),
+                        highlight: false,
+                        underline: true,
+                    }])
+                } else {
+                    None
+                },
+                preedit_cursor_byte: if req.is_suggest {
+                    Some(full_reading.len())
+                } else {
+                    None
+                },
+                page_size: Some(default_ps.clamp(1, 9)),
+                ..Default::default()
+            });
+        }
+        self.inner.lock().expect("hazkey lock").active_session = Some(0xFFFF_FFFF_0000_0002u64);
 
         if req.segments.len() == 1 {
             let hiragana = &req.segments[0].reading;
