@@ -1,5 +1,5 @@
 import type { HostContext, LayoutPlugin, RenderSnapshot, StateSnapshot } from '../../types/keybay';
-import { buildPreeditRender, decideLayoutHint, getModeLabel } from 'keybay/shared/layout';
+import { renderStandardLayout } from 'keybay/shared/layout';
 
 export const manifest = {
   id: 'hazkey.layout',
@@ -70,70 +70,17 @@ export function apply(ctx: HostContext): LayoutPlugin {
 
   return {
     render(state: StateSnapshot): RenderSnapshot {
-      const preeditRender = buildPreeditRender(state);
-      const hasPreedit = preeditRender !== null;
-
-      const items = state.segment_candidates[state.active_segment] || [];
-      const curIdx = state.selected_candidate[state.active_segment] ?? 0;
-      const paging = state.candidate_paging;
-
-      let candidatesRender = null;
-      if (items.length > 0) {
-        const pageSize = state.page_size || 9;
-        const labels = items.map((_, i) => `${(i % pageSize) + 1}. `);
-        candidatesRender = {
-          items,
-          cursor_index: paging?.unfocused ? null : curIdx,
-          page_size: pageSize,
-          layout_hint: decideLayoutHint(layoutMode, items),
-          selection_labels: labels,
-          total_count: null,
-          page_offset: 0,
-          has_prev: null,
-          has_next: null,
-        };
-      }
-
-      const custom = (state.custom_data || {}) as Record<string, unknown>;
-      const candCounter = typeof custom.hazkey_cand_counter === 'string' ? custom.hazkey_cand_counter : null;
-      const hiraParts = Array.isArray(custom.hazkey_hiragana_cursor)
-        ? (custom.hazkey_hiragana_cursor as string[])
-        : null;
-      const hasTabHint = custom.hazkey_tab_hint === true;
-
-      let auxUp: string | null = null;
-      let auxDown: string | null = null;
-      let auxAutoHideMs = 0;
-
-      if (candCounter) {
-        auxUp = candCounter;
-      } else if (state.phase === 'Composing' && showHiraAux && hiraParts && hiraParts.length === 3) {
-        const [before, onCur, after] = hiraParts;
-        const hiraCombined = onCur ? `${before}[${onCur}]${after}` : `${before}${after}`;
-        if (hiraCombined.length > 0) {
-          auxUp = hiraCombined;
-        }
-      } else if (showModePopup && state.mode_changed && !hasPreedit) {
-        auxUp = getModeLabel(state.mode);
-        auxAutoHideMs = modePopupMs;
-      }
-
-      if (state.mode === 'Direct' && hasPreedit) {
-        auxDown = '[Direct Input]';
-      } else if (state.phase === 'Composing' && showTabHint && hasTabHint && items.length > 0) {
-        auxDown = '[Press Tab to Select]';
-      }
-
-      return {
-        consumed: true,
-        client_preedit: preeditMode === 'inline' ? preeditRender : null,
-        popup_preedit: preeditMode === 'popup' ? preeditRender : null,
-        aux_up: auxUp,
-        aux_down: auxDown,
-        aux_auto_hide_ms: auxAutoHideMs,
-        candidates: candidatesRender,
-        epoch: state.epoch,
-      };
+      return renderStandardLayout(state, {
+        layoutMode,
+        preeditMode,
+        labelStyle: 'backend',
+        showAuxUp: state.phase === 'Converting' || showHiraAux,
+        showAuxDown: showTabHint || state.mode === 'Direct',
+        showModePopup,
+        fallbackPopupMs: modePopupMs,
+        showSegmentFallback: true,
+        pagedHeader: true,
+      });
     },
   };
 }

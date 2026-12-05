@@ -172,11 +172,10 @@ impl HazkeySessionPool {
     }
 
     fn clear_hazkey_custom(state: &mut SessionState) {
+        state.aux_up_text = None;
+        state.aux_down_text = None;
         if let Some(obj) = state.custom_data.as_object_mut() {
             obj.remove("hazkey_live_index");
-            obj.remove("hazkey_cand_counter");
-            obj.remove("hazkey_hiragana_cursor");
-            obj.remove("hazkey_tab_hint");
         }
     }
 
@@ -293,23 +292,27 @@ impl HazkeySessionPool {
                 has_next: None,
                 footer_label: None,
                 unfocused: true,
+                selection_labels: Vec::new(),
+                numbered: Some(true),
             });
             let hira_cursor = self.get_hiragana_with_cursor();
+            state.aux_up_text = hira_cursor.and_then(|(b, o, a)| {
+                let combined = if o.is_empty() {
+                    format!("{b}{a}")
+                } else {
+                    format!("{b}[{o}]{a}")
+                };
+                if combined.is_empty() { None } else { Some(combined) }
+            });
+            state.aux_down_text = if state.mode == InputMode::Direct && !state.preedit.text.is_empty() {
+                Some("[Direct Input]".to_string())
+            } else if !state.segment_candidates.is_empty() {
+                Some("[Press Tab to Select]".to_string())
+            } else {
+                None
+            };
             if let Some(obj) = state.custom_data.as_object_mut() {
                 obj.insert("hazkey_live_index".into(), json!(res.live_text_index));
-                obj.remove("hazkey_cand_counter");
-                if let Some((b, o, a)) = hira_cursor {
-                    obj.insert(
-                        "hazkey_hiragana_cursor".into(),
-                        json!([b, o, a]),
-                    );
-                } else {
-                    obj.remove("hazkey_hiragana_cursor");
-                }
-                obj.insert(
-                    "hazkey_tab_hint".into(),
-                    json!(!state.segment_candidates.is_empty()),
-                );
             }
         } else {
             state.phase = SessionPhase::Converting;
@@ -333,6 +336,8 @@ impl HazkeySessionPool {
                 has_next: None,
                 footer_label: None,
                 unfocused: false,
+                selection_labels: Vec::new(),
+                numbered: Some(true),
             });
             if sub_hiragana.is_empty() {
                 sub_hiragana.push(String::new());
@@ -393,14 +398,8 @@ impl HazkeySessionPool {
         };
         state.preedit_spans = Some(spans);
         state.preedit_cursor_byte = Some(full_text.len());
-        if let Some(obj) = state.custom_data.as_object_mut() {
-            obj.insert(
-                "hazkey_cand_counter".into(),
-                json!(format!("[{}/{}]", idx + 1, cands.len())),
-            );
-            obj.remove("hazkey_hiragana_cursor");
-            obj.remove("hazkey_tab_hint");
-        }
+        state.aux_up_text = Some(format!("[{}/{}]", idx + 1, cands.len()));
+        state.aux_down_text = None;
     }
 
     fn commit_current_and_reset(
@@ -704,6 +703,8 @@ impl HazkeySessionPool {
                         has_next: None,
                         footer_label: None,
                         unfocused: false,
+                        selection_labels: Vec::new(),
+                        numbered: Some(true),
                     });
                     let meta = self.get_meta(session_id);
                     Self::update_converting_preview(state, &meta.sub_hiragana);
@@ -1047,5 +1048,34 @@ impl HazkeySessionPool {
             commands::NewComposingText {},
         ));
         Ok(all)
+    }
+
+    /// Extract editable hiragana reading from Hazkey session for generic Correction plugins.
+    pub fn extract_editable_reading(
+        &self,
+        session_id: u64,
+        state: &SessionState,
+    ) -> Result<Option<String>> {
+        if state.preedit.text.is_empty()
+            || state.mode == InputMode::Direct
+            || state.preedit.text.is_ascii()
+        {
+            return Ok(None);
+        }
+        let reading = match self.get_hiragana_with_cursor() {
+            Some((b, o, a)) => format!("{b}{o}{a}"),
+            None => self.get_composing_string(
+                commands::get_composing_string::CharType::Hiragana,
+                &state.preedit.text,
+            )?,
+        };
+        if reading.is_empty() {
+            return Ok(None);
+        }
+        let _ = self.send_req(request_envelope::Payload::NewComposingText(
+            commands::NewComposingText {},
+        ));
+        self.set_meta(session_id, HazkeySessionMeta::default());
+        Ok(Some(reading))
     }
 }
