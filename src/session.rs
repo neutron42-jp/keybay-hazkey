@@ -1049,33 +1049,4 @@ impl HazkeySessionPool {
         ));
         Ok(all)
     }
-
-    /// Extract editable hiragana reading from Hazkey session for generic Correction plugins.
-    pub fn extract_editable_reading(
-        &self,
-        session_id: u64,
-        state: &SessionState,
-    ) -> Result<Option<String>> {
-        if state.preedit.text.is_empty()
-            || state.mode == InputMode::Direct
-            || state.preedit.text.is_ascii()
-        {
-            return Ok(None);
-        }
-        let reading = match self.get_hiragana_with_cursor() {
-            Some((b, o, a)) => format!("{b}{o}{a}"),
-            None => self.get_composing_string(
-                commands::get_composing_string::CharType::Hiragana,
-                &state.preedit.text,
-            )?,
-        };
-        if reading.is_empty() {
-            return Ok(None);
-        }
-        let _ = self.send_req(request_envelope::Payload::NewComposingText(
-            commands::NewComposingText {},
-        ));
-        self.set_meta(session_id, HazkeySessionMeta::default());
-        Ok(Some(reading))
-    }
 }
